@@ -118,3 +118,16 @@ export interface PollSummary {
   vehicles: PollVehicleResult[];
   error?: string;
 }
+
+export interface PollTraceRow {
+  id: number;
+  checked_at: string;
+  source: string;
+  status: string;
+  token_refreshed: number;
+  vehicle_count: number;
+  polled_count: number;
+  full_events_recorded: number;
+  details_json: string | null;
+  error: string | null;
+}

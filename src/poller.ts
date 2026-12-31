@@ -10,6 +10,7 @@ import {
   getOAuthTokens,
   getVehicleState,
   persistChargeReading,
+  recordPollTrace,
   saveOAuthTokens,
   upsertVehicleStatusOnly,
 } from "./db.ts";
@@ -107,6 +108,18 @@ export async function ensureFreshTokens(
   };
 }
 
+async function finalizePoll(env: Env, summary: PollSummary): Promise<PollSummary> {
+  try {
+    await recordPollTrace(env.DB, summary);
+  } catch (err) {
+    logError("poll_trace_write_failed", {
+      source: summary.source,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return summary;
+}
+
 export async function runChargePoll(
   env: Env,
   source: "cron" | "manual",
@@ -127,25 +140,25 @@ export async function runChargePoll(
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown token refresh error";
     logError("token_refresh_failed", { source, error: message });
-    return {
+    return finalizePoll(env, {
       checkedAt,
       source,
       status: "error",
       tokenRefreshed: false,
       vehicles: [],
       error: message,
-    };
+    });
   }
 
   if (!tokens) {
     logInfo("poll_skipped_unauthenticated", { source });
-    return {
+    return finalizePoll(env, {
       checkedAt,
       source,
       status: "not_authenticated",
       tokenRefreshed: false,
       vehicles: [],
-    };
+    });
   }
 
   let vehicles;
@@ -154,14 +167,14 @@ export async function runChargePoll(
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to list vehicles";
     logError("list_vehicles_failed", { source, error: message });
-    return {
+    return finalizePoll(env, {
       checkedAt,
       source,
       status: "error",
       tokenRefreshed,
       vehicles: [],
       error: message,
-    };
+    });
   }
 
   const targetVin = env.TESLA_VIN.trim().toUpperCase();
@@ -304,11 +317,11 @@ export async function runChargePoll(
     fullEventsRecorded: results.filter((r) => r.recordedFullChargeEvent).length,
   });
 
-  return {
+  return finalizePoll(env, {
     checkedAt,
     source,
     status: "ok",
     tokenRefreshed,
     vehicles: results,
-  };
+  });
 }

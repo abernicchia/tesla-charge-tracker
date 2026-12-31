@@ -21,7 +21,8 @@ Built to stay comfortably inside **both** free tiers:
 ## Project Structure
 
 - `cloudflare.config.ts` — Typed `cf` config (D1 binding, `*/30 * * * *` cron trigger, observability logs & traces, vars, secrets)
-- `migrations/0001_initial.sql` — D1 schema (`oauth_tokens`, `oauth_states`, `vehicle_state`, `full_charge_events`, `charge_samples`)
+- `migrations/0001_initial.sql` — Initial D1 schema (`oauth_tokens`, `oauth_states`, `vehicle_state`, `full_charge_events`, `charge_samples`)
+- `migrations/0002_poll_traces.sql` — Rolling poll execution trace table (`poll_traces`)
 - `src/index.ts` — Worker `fetch` + `scheduled` handlers and routes
 - `src/poller.ts` — Token refresh, online-only polling, and 100% transition detection
 - `src/tesla.ts` — Tesla Fleet API & OAuth 2.0 client
@@ -124,9 +125,24 @@ npm run deploy
 | `GET` | `/auth/callback` | CSRF `state` | Tesla OAuth 2.0 redirect handler |
 | `POST` | `/api/auth/start` | `Bearer ADMIN_TOKEN` | Generates OAuth state and returns `{ authorizeUrl }` |
 | `POST` | `/admin/register-partner` | `Bearer ADMIN_TOKEN` | Registers domain with Tesla `partner_accounts` |
-| `GET` | `/api/status` | `Bearer ADMIN_TOKEN` | Auth metadata, latest vehicle states, recent samples |
+| `GET` | `/api/status` | `Bearer ADMIN_TOKEN` | Auth metadata, latest vehicle states, recent samples, recent poll traces |
 | `GET` | `/api/events?vin=&limit=100` | `Bearer ADMIN_TOKEN` | Lists recorded 100% charge events |
 | `POST` | `/api/poll` | `Bearer ADMIN_TOKEN` | Manually runs a charge check |
+
+---
+
+## Database Schema
+
+Defined in `migrations/0001_initial.sql` and `migrations/0002_poll_traces.sql` (Cloudflare D1 / SQLite):
+
+| Table | Purpose | When Modified |
+|---|---|---|
+| `oauth_tokens` | Single-row (`id = 1`) store for AES-256-GCM encrypted Tesla OAuth access & refresh tokens, token type, scope, and expiry. | **Upserted** on `GET /auth/callback` after completing OAuth login, and during a poll (cron or `POST /api/poll`) whenever the access token is within 5 minutes of expiry and gets refreshed. |
+| `oauth_states` | Short-lived, single-use CSRF `state` tokens (10-minute TTL) for validating the OAuth 2.0 callback. | **Expired rows deleted & new row inserted** on `POST /api/auth/start`; **deleted** (atomically consumed) on `GET /auth/callback`. |
+| `vehicle_state` | Latest known state and charge snapshot per vehicle (keyed by `vin`), including `is_at_full` for edge-triggered 100% detection, `last_sample_at`, `last_checked_at`, and `last_error`. | **Upserted** on every poll (cron or `POST /api/poll`) for each tracked vehicle: full charge fields + `is_at_full` when `online` and `charge_state` succeeds (clearing `last_error`), or status/error fields only when `asleep`/`offline`, HTTP `408`, or on API error. |
+| `full_charge_events` | Permanent append-only log of every time a vehicle reaches `100%` charge (`reached_at`, battery/charger metrics, `source`: `cron` or `manual`). | **Inserted** during a poll (batched with `vehicle_state` and `charge_samples`) only when `battery_level >= 100` and `vehicle_state.is_at_full` was previously `0` (resets at `<= 98%` or while actively `Charging` below `100%`). Never updated or deleted. |
+| `charge_samples` | Append-only history of charge readings collected while a vehicle is online (used for recent trend inspection in `/api/status`). | **Inserted** during a poll (batched with `vehicle_state`) every time a tracked vehicle is `online` and `charge_state` is successfully fetched. Never updated or deleted. |
+| `poll_traces` | Rolling log of every poll execution (`checked_at`, `source`, `status`, `token_refreshed`, vehicle/poll/full-event counts, per-vehicle `details_json`, `error`) to verify cron & manual polls ran as expected. | **Inserted & pruned to the latest 100 rows** (in a single D1 batch) at the end of every cron run or manual `POST /api/poll`, regardless of outcome (`ok`, `not_authenticated`, or `error`). |
 
 ---
 

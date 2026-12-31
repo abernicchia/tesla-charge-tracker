@@ -14,6 +14,7 @@ import {
   createOAuthState,
   getOAuthTokenMetadata,
   listFullChargeEvents,
+  listPollTraces,
   listRecentChargeSamples,
   listVehicleStates,
   saveOAuthTokens,
@@ -219,10 +220,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     const denied = await requireAdmin(request, env);
     if (denied) return denied;
 
-    const [auth, vehicles, recentSamples] = await Promise.all([
+    const [auth, vehicles, recentSamples, recentPolls] = await Promise.all([
       getOAuthTokenMetadata(env.DB),
       listVehicleStates(env.DB),
       listRecentChargeSamples(env.DB, { limit: 20 }),
+      listPollTraces(env.DB, { limit: 20 }),
     ]);
 
     return Response.json({
@@ -232,6 +234,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       auth,
       vehicles,
       recentSamples,
+      recentPolls,
     });
   }
 

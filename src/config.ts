@@ -3,6 +3,7 @@ import type { RegionEndpoints, TeslaRegion } from "./types.ts";
 export const OAUTH_SCOPES = "openid offline_access vehicle_device_data";
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000; // Refresh 5 minutes before expiry
+export const POLL_TRACE_RETENTION_LIMIT = 100;
 
 /**
  * Thresholds for edge-triggered 100% charge detection.

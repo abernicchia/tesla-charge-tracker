@@ -1,8 +1,11 @@
+import { POLL_TRACE_RETENTION_LIMIT } from "./config.ts";
 import { decryptSecret, encryptSecret } from "./crypto.ts";
 import type {
   ChargeSampleRow,
   DecryptedTokens,
   FullChargeEventRow,
+  PollSummary,
+  PollTraceRow,
   VehicleStateRow,
 } from "./types.ts";
 
@@ -335,5 +338,61 @@ export async function listRecentChargeSamples(
     )
     .bind(limit)
     .all<ChargeSampleRow>();
+  return results;
+}
+
+export async function recordPollTrace(
+  db: D1Database,
+  summary: PollSummary,
+  retentionLimit: number = POLL_TRACE_RETENTION_LIMIT,
+): Promise<void> {
+  const polledCount = summary.vehicles.filter((v) => v.polledChargeState).length;
+  const fullEventsRecorded = summary.vehicles.filter((v) => v.recordedFullChargeEvent).length;
+  const detailsJson = summary.vehicles.length > 0 ? JSON.stringify(summary.vehicles) : null;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO poll_traces (
+           checked_at, source, status, token_refreshed, vehicle_count,
+           polled_count, full_events_recorded, details_json, error
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        summary.checkedAt,
+        summary.source,
+        summary.status,
+        summary.tokenRefreshed ? 1 : 0,
+        summary.vehicles.length,
+        polledCount,
+        fullEventsRecorded,
+        detailsJson,
+        summary.error ?? null,
+      ),
+    db
+      .prepare(
+        `DELETE FROM poll_traces
+         WHERE id NOT IN (
+           SELECT id FROM poll_traces ORDER BY id DESC LIMIT ?
+         )`,
+      )
+      .bind(retentionLimit),
+  ]);
+}
+
+export async function listPollTraces(
+  db: D1Database,
+  options: { limit?: number } = {},
+): Promise<PollTraceRow[]> {
+  const limit = Math.min(Math.max(options.limit ?? 20, 1), POLL_TRACE_RETENTION_LIMIT);
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM poll_traces
+       ORDER BY checked_at DESC, id DESC
+       LIMIT ?`,
+    )
+    .bind(limit)
+    .all<PollTraceRow>();
   return results;
 }

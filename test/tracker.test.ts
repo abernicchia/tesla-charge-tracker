@@ -4,7 +4,7 @@ import { extractDomain, getRegionEndpoints, normalizePem } from "../src/config.t
 import { decryptSecret, encryptSecret, generateRandomState, timingSafeEqualStrings } from "../src/crypto.ts";
 import worker from "../src/index.ts";
 import { evaluateFullChargeTransition, runChargePoll } from "../src/poller.ts";
-import type { Env, FullChargeEventRow, VehicleStateRow } from "../src/types.ts";
+import type { Env, FullChargeEventRow, PollTraceRow, VehicleStateRow } from "../src/types.ts";
 
 // Cloudflare Workers exposes crypto.subtle.timingSafeEqual; Node.js exposes it on node:crypto.
 if (typeof crypto.subtle.timingSafeEqual !== "function") {
@@ -36,6 +36,8 @@ interface MockDbState {
   vehicleStates: Map<string, VehicleStateRow>;
   fullChargeEvents: FullChargeEventRow[];
   chargeSamples: Array<{ vin: string; battery_level: number; sampled_at: string }>;
+  pollTraces: PollTraceRow[];
+  nextPollTraceId: number;
 }
 
 function createMockD1(): { db: D1Database; state: MockDbState } {
@@ -45,6 +47,8 @@ function createMockD1(): { db: D1Database; state: MockDbState } {
     vehicleStates: new Map(),
     fullChargeEvents: [],
     chargeSamples: [],
+    pollTraces: [],
+    nextPollTraceId: 1,
   };
 
   function makeStatement(sql: string, bound: unknown[] = []): D1PreparedStatement {
@@ -125,6 +129,24 @@ function createMockD1(): { db: D1Database; state: MockDbState } {
           source: String(bound[9]),
           created_at: String(bound[10]),
         });
+      } else if (normalized.startsWith("INSERT INTO poll_traces")) {
+        state.pollTraces.push({
+          id: state.nextPollTraceId++,
+          checked_at: String(bound[0]),
+          source: String(bound[1]),
+          status: String(bound[2]),
+          token_refreshed: Number(bound[3]),
+          vehicle_count: Number(bound[4]),
+          polled_count: Number(bound[5]),
+          full_events_recorded: Number(bound[6]),
+          details_json: (bound[7] as string | null) ?? null,
+          error: (bound[8] as string | null) ?? null,
+        });
+      } else if (normalized.startsWith("DELETE FROM poll_traces WHERE id NOT IN")) {
+        const limit = Number(bound[0]);
+        if (state.pollTraces.length > limit) {
+          state.pollTraces = state.pollTraces.slice(-limit);
+        }
       }
       return { success: true, meta: {} as D1Meta & Record<string, unknown>, results: [] };
     };
@@ -187,6 +209,14 @@ function createMockD1(): { db: D1Database; state: MockDbState } {
             success: true,
             meta: {} as D1Meta & Record<string, unknown>,
             results: [...state.chargeSamples].reverse() as T[],
+          };
+        }
+        if (normalized.startsWith("SELECT * FROM poll_traces")) {
+          const limit = Number(bound[0]);
+          return {
+            success: true,
+            meta: {} as D1Meta & Record<string, unknown>,
+            results: [...state.pollTraces].reverse().slice(0, limit) as T[],
           };
         }
         return { success: true, meta: {} as D1Meta & Record<string, unknown>, results: [] };
@@ -434,6 +464,22 @@ describe("runChargePoll", () => {
     expect(result.status).toBe("ok");
     expect(result.vehicles[0]?.skippedReason).toBe("vehicle_unavailable_408");
     expect(state.vehicleStates.get("5YJ3E1EA1NF000001")?.last_error).toBe("vehicle_unavailable_408");
+  });
+
+  it("records a poll trace on every poll and retains only the last 100 traces", async () => {
+    const { db, state } = createMockD1();
+    const env = makeEnv(db);
+    const baseMs = 1_700_000_000_000;
+
+    for (let i = 0; i < 105; i++) {
+      await runChargePoll(env, "cron", { nowMs: baseMs + i * 60_000 });
+    }
+
+    expect(state.pollTraces).toHaveLength(100);
+    expect(state.pollTraces[0]?.id).toBe(6);
+    expect(state.pollTraces[99]?.id).toBe(105);
+    expect(state.pollTraces[99]?.status).toBe("not_authenticated");
+    expect(state.pollTraces[99]?.source).toBe("cron");
   });
 });
 
