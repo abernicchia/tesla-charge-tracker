@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Secrets & local env files (NEVER commit)
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.pem
+
+# Build & local Cloudflare state
+dist/
+.cloudflare/
+.wrangler/
