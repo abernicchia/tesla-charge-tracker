@@ -19,7 +19,7 @@ import {
   listVehicleStates,
   saveOAuthTokens,
 } from "./db.ts";
-import { runChargePoll } from "./poller.ts";
+import { inspectChargeState, runChargePoll } from "./poller.ts";
 import {
   buildAuthorizeUrl,
   exchangeAuthorizationCode,
@@ -257,6 +257,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (denied) return denied;
 
     const summary = await runChargePoll(env, "manual");
+    const status = summary.status === "error" ? 502 : 200;
+    return Response.json(summary, { status });
+  }
+
+  // 10. Protected: Manually inspect all charge_state attributes with descriptions
+  if (method === "POST" && pathname === "/api/charge-state") {
+    const denied = await requireAdmin(request, env);
+    if (denied) return denied;
+
+    const summary = await inspectChargeState(env);
     const status = summary.status === "error" ? 502 : 200;
     return Response.json(summary, { status });
   }

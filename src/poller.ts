@@ -1,3 +1,4 @@
+import { formatChargeStateAttributes } from "./charge-state-docs.ts";
 import {
   FULL_CHARGE_THRESHOLD,
   getRegionEndpoints,
@@ -16,12 +17,20 @@ import {
 } from "./db.ts";
 import {
   fetchVehicleChargeState,
+  getUsableBatteryLevel,
   listVehicles,
   refreshAccessToken,
   TeslaApiError,
   type FetchLike,
 } from "./tesla.ts";
-import type { DecryptedTokens, Env, PollSummary, PollVehicleResult } from "./types.ts";
+import type {
+  ChargeStateInspectionSummary,
+  ChargeStateInspectionVehicle,
+  DecryptedTokens,
+  Env,
+  PollSummary,
+  PollVehicleResult,
+} from "./types.ts";
 
 /**
  * Edge-triggered detection for reaching 100% charge.
@@ -218,7 +227,10 @@ export async function runChargePoll(
         fetchFn,
       );
 
-      if (!chargeState) {
+      // Use usable_battery_level so the dashboard & 100% detection match the Tesla app.
+      const batteryLevel = chargeState ? getUsableBatteryLevel(chargeState) : null;
+
+      if (!chargeState || batteryLevel === null) {
         await upsertVehicleStatusOnly(env.DB, {
           vin: vehicle.vin,
           displayName: vehicle.display_name ?? null,
@@ -241,7 +253,7 @@ export async function runChargePoll(
       const previous = await getVehicleState(env.DB, vehicle.vin);
       const transition = evaluateFullChargeTransition({
         previousIsAtFull: previous?.is_at_full === 1,
-        batteryLevel: chargeState.battery_level,
+        batteryLevel,
         chargingState: chargeState.charging_state,
       });
 
@@ -249,7 +261,7 @@ export async function runChargePoll(
         vin: vehicle.vin,
         displayName: vehicle.display_name ?? null,
         lastVehicleState: vehicleState,
-        batteryLevel: chargeState.battery_level,
+        batteryLevel,
         batteryRange: chargeState.battery_range ?? null,
         chargingState: chargeState.charging_state ?? null,
         chargeLimitSoc: chargeState.charge_limit_soc ?? null,
@@ -265,7 +277,7 @@ export async function runChargePoll(
       if (transition.shouldRecordFullEvent) {
         logInfo("full_charge_reached", {
           vin: vehicle.vin,
-          batteryLevel: chargeState.battery_level,
+          batteryLevel,
           chargingState: chargeState.charging_state ?? null,
           source,
         });
@@ -276,7 +288,7 @@ export async function runChargePoll(
         displayName: vehicle.display_name ?? null,
         vehicleState,
         polledChargeState: true,
-        batteryLevel: chargeState.battery_level,
+        batteryLevel,
         chargingState: chargeState.charging_state,
         recordedFullChargeEvent: transition.shouldRecordFullEvent,
       });
@@ -324,4 +336,132 @@ export async function runChargePoll(
     tokenRefreshed,
     vehicles: results,
   });
+}
+
+export async function inspectChargeState(
+  env: Env,
+  options: { nowMs?: number; fetchFn?: FetchLike } = {},
+): Promise<ChargeStateInspectionSummary> {
+  const nowMs = options.nowMs ?? Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  const fetchFn = options.fetchFn ?? fetch;
+  const endpoints = getRegionEndpoints(env.TESLA_REGION);
+
+  let tokenRefreshed = false;
+  let tokens: DecryptedTokens | null;
+
+  try {
+    const tokenResult = await ensureFreshTokens(env, nowMs, fetchFn);
+    tokens = tokenResult.tokens;
+    tokenRefreshed = tokenResult.refreshed;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unknown token refresh error";
+    logError("charge_state_inspect_token_refresh_failed", { error: message });
+    return {
+      checkedAt,
+      status: "error",
+      tokenRefreshed: false,
+      vehicles: [],
+      error: message,
+    };
+  }
+
+  if (!tokens) {
+    return {
+      checkedAt,
+      status: "not_authenticated",
+      tokenRefreshed: false,
+      vehicles: [],
+    };
+  }
+
+  let vehicles;
+  try {
+    vehicles = await listVehicles({ endpoints, accessToken: tokens.accessToken }, fetchFn);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to list vehicles";
+    logError("charge_state_inspect_list_vehicles_failed", { error: message });
+    return {
+      checkedAt,
+      status: "error",
+      tokenRefreshed,
+      vehicles: [],
+      error: message,
+    };
+  }
+
+  const targetVin = env.TESLA_VIN.trim().toUpperCase();
+  const selectedVehicles = targetVin
+    ? vehicles.filter((v) => v.vin.toUpperCase() === targetVin)
+    : vehicles;
+
+  const results: ChargeStateInspectionVehicle[] = [];
+
+  for (const vehicle of selectedVehicles) {
+    const vehicleState = vehicle.state ?? "unknown";
+
+    if (vehicleState !== "online") {
+      results.push({
+        vin: vehicle.vin,
+        displayName: vehicle.display_name ?? null,
+        vehicleState,
+        attributes: [],
+        skippedReason: `vehicle_${vehicleState}`,
+      });
+      continue;
+    }
+
+    try {
+      const chargeState = await fetchVehicleChargeState(
+        {
+          endpoints,
+          accessToken: tokens.accessToken,
+          vin: vehicle.vin,
+        },
+        fetchFn,
+      );
+
+      if (!chargeState) {
+        results.push({
+          vin: vehicle.vin,
+          displayName: vehicle.display_name ?? null,
+          vehicleState,
+          attributes: [],
+          skippedReason: "vehicle_unavailable_408",
+        });
+        continue;
+      }
+
+      results.push({
+        vin: vehicle.vin,
+        displayName: vehicle.display_name ?? null,
+        vehicleState,
+        attributes: formatChargeStateAttributes(chargeState),
+      });
+    } catch (err) {
+      const errorLabel =
+        err instanceof TeslaApiError ? `tesla_http_${err.status}` : "charge_state_error";
+      const message = err instanceof Error ? err.message : "Unknown error";
+
+      logError("charge_state_inspect_failed", {
+        vin: vehicle.vin,
+        error: message,
+      });
+
+      results.push({
+        vin: vehicle.vin,
+        displayName: vehicle.display_name ?? null,
+        vehicleState,
+        attributes: [],
+        error: errorLabel,
+      });
+    }
+  }
+
+  return {
+    checkedAt,
+    status: "ok",
+    tokenRefreshed,
+    vehicles: results,
+  };
 }

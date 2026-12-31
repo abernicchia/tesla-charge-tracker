@@ -1,9 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { describeChargeStateAttribute, formatChargeStateAttributes } from "../src/charge-state-docs.ts";
 import { extractDomain, getRegionEndpoints, normalizePem } from "../src/config.ts";
 import { decryptSecret, encryptSecret, generateRandomState, timingSafeEqualStrings } from "../src/crypto.ts";
 import worker from "../src/index.ts";
-import { evaluateFullChargeTransition, runChargePoll } from "../src/poller.ts";
+import { evaluateFullChargeTransition, inspectChargeState, runChargePoll } from "../src/poller.ts";
+import { getUsableBatteryLevel } from "../src/tesla.ts";
 import type { Env, FullChargeEventRow, PollTraceRow, VehicleStateRow } from "../src/types.ts";
 
 // Cloudflare Workers exposes crypto.subtle.timingSafeEqual; Node.js exposes it on node:crypto.
@@ -330,7 +332,64 @@ describe("evaluateFullChargeTransition", () => {
   });
 });
 
+describe("getUsableBatteryLevel", () => {
+  it("prefers usable_battery_level to match the Tesla app, with battery_level fallback", () => {
+    expect(getUsableBatteryLevel({ battery_level: 95, usable_battery_level: 94 })).toBe(94);
+    expect(getUsableBatteryLevel({ battery_level: 78 })).toBe(78);
+    expect(getUsableBatteryLevel({ usable_battery_level: 80 })).toBe(80);
+    expect(getUsableBatteryLevel({})).toBeNull();
+    expect(getUsableBatteryLevel({ battery_level: 95, usable_battery_level: Number.NaN })).toBe(95);
+  });
+});
+
 describe("runChargePoll", () => {
+  it("stores usable_battery_level (app value) instead of battery_level when they differ", async () => {
+    const { db, state } = createMockD1();
+    const env = makeEnv(db);
+    const nowMs = 1_700_000_000_000;
+
+    state.oauthTokens = {
+      access_token_enc: await encryptSecret("access-1", TEST_KEY_BASE64),
+      refresh_token_enc: await encryptSecret("refresh-1", TEST_KEY_BASE64),
+      token_type: "Bearer",
+      scope: "openid offline_access vehicle_device_data",
+      expires_at: nowMs + 60 * 60 * 1000,
+      updated_at: new Date(nowMs).toISOString(),
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/1/vehicles")) {
+        return Response.json({
+          response: [{ id: 1, vin: "5YJ3E1EA1NF000001", display_name: "Model 3", state: "online" }],
+        });
+      }
+      if (url.includes("/vehicle_data?endpoints=charge_state")) {
+        return Response.json({
+          response: {
+            charge_state: {
+              battery_level: 95,
+              usable_battery_level: 94,
+              battery_range: 240,
+              charging_state: "Charging",
+              charge_limit_soc: 95,
+              charger_power: 7,
+              timestamp: nowMs - 1000,
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const result = await runChargePoll(env, "manual", { nowMs, fetchFn: fetchMock });
+    expect(result.status).toBe("ok");
+    expect(result.vehicles[0]?.batteryLevel).toBe(94);
+    expect(state.vehicleStates.get("5YJ3E1EA1NF000001")?.battery_level).toBe(94);
+    expect(state.chargeSamples[0]?.battery_level).toBe(94);
+    expect(state.fullChargeEvents).toHaveLength(0);
+  });
+
   it("skips cleanly when not authenticated", async () => {
     const { db } = createMockD1();
     const env = makeEnv(db);
@@ -511,6 +570,7 @@ describe("Worker HTTP routes", () => {
       ["GET", "/api/status"],
       ["GET", "/api/events"],
       ["POST", "/api/poll"],
+      ["POST", "/api/charge-state"],
       ["POST", "/api/auth/start"],
       ["POST", "/admin/register-partner"],
     ] as const) {
@@ -555,5 +615,112 @@ describe("Worker HTTP routes", () => {
       ctx,
     );
     expect(badCallback.status).toBe(400);
+  });
+
+  it("renders the Get Charge State button on the admin dashboard", async () => {
+    const { db } = createMockD1();
+    const env = makeEnv(db);
+    const ctx = {} as ExecutionContext;
+
+    const res = await worker.fetch(new Request("https://tracker.example.com/"), env, ctx);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="btn-charge-state"');
+    expect(html).toContain("/api/charge-state");
+  });
+});
+
+describe("Charge state inspection", () => {
+  it("formats all charge_state attributes alphabetically with descriptions and fallback", () => {
+    const attrs = formatChargeStateAttributes({
+      usable_battery_level: 80,
+      battery_level: 82,
+      custom_future_flag: true,
+    });
+
+    expect(attrs.map((a) => a.key)).toEqual([
+      "battery_level",
+      "custom_future_flag",
+      "usable_battery_level",
+    ]);
+    expect(attrs[0]).toEqual({
+      key: "battery_level",
+      value: 82,
+      description: describeChargeStateAttribute("battery_level"),
+    });
+    expect(attrs[1]?.description).toContain("Additional Tesla Fleet API charge_state attribute");
+  });
+
+  it("formats mile-based charge_state attributes with both miles and kilometers", () => {
+    const attrs = formatChargeStateAttributes({
+      battery_range: 245.5,
+      charge_rate: 30,
+      est_battery_range: 200,
+    });
+
+    expect(attrs.find((a) => a.key === "battery_range")?.value).toBe("245.5 mi (395.1 km)");
+    expect(attrs.find((a) => a.key === "est_battery_range")?.value).toBe("200 mi (321.9 km)");
+    expect(attrs.find((a) => a.key === "charge_rate")?.value).toBe("30 mi/h (48.3 km/h)");
+  });
+
+  it("retrieves all charge_state attributes for online vehicles and skips asleep vehicles", async () => {
+    const { db } = createMockD1();
+    const env = makeEnv(db);
+    const nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+
+    // Seed encrypted OAuth tokens
+    const accessTokenEnc = await encryptSecret("live-access-token", TEST_KEY_BASE64);
+    const refreshTokenEnc = await encryptSecret("live-refresh-token", TEST_KEY_BASE64);
+    await db
+      .prepare(
+        "INSERT INTO oauth_tokens (id, access_token_enc, refresh_token_enc, token_type, scope, expires_at, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(accessTokenEnc, refreshTokenEnc, "Bearer", "openid vehicle_device_data", nowMs + 3600_000, new Date(nowMs).toISOString())
+      .run();
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/1/vehicles")) {
+        return Response.json({
+          response: [
+            { id: 1, vin: "5YJ3E1EA1NF000001", display_name: "Online Car", state: "online" },
+            { id: 2, vin: "5YJ3E1EA1NF000002", display_name: "Sleeping Car", state: "asleep" },
+          ],
+        });
+      }
+      if (url.includes("/api/1/vehicles/5YJ3E1EA1NF000001/vehicle_data?endpoints=charge_state")) {
+        return Response.json({
+          response: {
+            charge_state: {
+              battery_level: 78,
+              battery_range: 245.5,
+              charging_state: "Charging",
+              charger_voltage: 240,
+              charge_amps: 32,
+              fast_charger_present: false,
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const summary = await inspectChargeState(env, { nowMs, fetchFn: mockFetch });
+    expect(summary.status).toBe("ok");
+    expect(summary.vehicles).toHaveLength(2);
+
+    const online = summary.vehicles[0]!;
+    expect(online.vin).toBe("5YJ3E1EA1NF000001");
+    expect(online.attributes).toHaveLength(6);
+    expect(online.attributes.find((a) => a.key === "charger_voltage")).toEqual({
+      key: "charger_voltage",
+      value: 240,
+      description: describeChargeStateAttribute("charger_voltage"),
+    });
+
+    const asleep = summary.vehicles[1]!;
+    expect(asleep.vin).toBe("5YJ3E1EA1NF000002");
+    expect(asleep.attributes).toEqual([]);
+    expect(asleep.skippedReason).toBe("vehicle_asleep");
   });
 });

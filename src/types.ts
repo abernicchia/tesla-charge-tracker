@@ -48,12 +48,37 @@ export interface TeslaVehicleSummary {
 }
 
 export interface TeslaChargeState {
-  battery_level: number;
+  battery_level?: number;
+  usable_battery_level?: number;
   battery_range?: number;
   charging_state?: string;
   charge_limit_soc?: number;
   charger_power?: number;
   timestamp?: number;
+  [key: string]: unknown;
+}
+
+export interface ChargeStateAttribute {
+  key: string;
+  value: unknown;
+  description: string;
+}
+
+export interface ChargeStateInspectionVehicle {
+  vin: string;
+  displayName: string | null;
+  vehicleState: string;
+  attributes: ChargeStateAttribute[];
+  skippedReason?: string;
+  error?: string;
+}
+
+export interface ChargeStateInspectionSummary {
+  checkedAt: string;
+  status: "ok" | "not_authenticated" | "error";
+  tokenRefreshed: boolean;
+  vehicles: ChargeStateInspectionVehicle[];
+  error?: string;
 }
 
 export interface VehicleStateRow {

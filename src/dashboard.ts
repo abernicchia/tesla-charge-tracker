@@ -75,6 +75,10 @@ export function renderDashboardPage(): string {
     .status-msg.err { color: #fca5a5; }
     .hidden { display: none; }
     .table-wrap { overflow-x: auto; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #7dd3fc; }
+    .charge-state-vehicle { margin-bottom: 18px; }
+    .charge-state-vehicle:last-child { margin-bottom: 0; }
+    .charge-state-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
   </style>
 </head>
 <body>
@@ -104,6 +108,7 @@ export function renderDashboardPage(): string {
           </div>
           <div class="row">
             <button id="btn-poll" type="button">Poll Now</button>
+            <button id="btn-charge-state" class="secondary" type="button">Get Charge State</button>
             <button id="btn-connect" class="secondary" type="button">Connect Tesla</button>
             <button id="btn-register" class="secondary" type="button">Register Domain</button>
             <button id="btn-lock" class="secondary" type="button">Lock</button>
@@ -115,6 +120,17 @@ export function renderDashboardPage(): string {
       <div class="card">
         <h2 style="margin: 0 0 12px; font-size: 16px;">Vehicles</h2>
         <div id="vehicles" class="grid"><div class="muted">No vehicles recorded yet.</div></div>
+      </div>
+
+      <div id="charge-state-card" class="card hidden">
+        <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+          <div>
+            <h2 style="margin: 0; font-size: 16px;">Charge State Attributes</h2>
+            <div id="charge-state-meta" class="muted"></div>
+          </div>
+          <button id="btn-hide-charge-state" class="secondary" type="button">Hide</button>
+        </div>
+        <div id="charge-state-content"></div>
       </div>
 
       <div class="card">
@@ -157,6 +173,11 @@ export function renderDashboardPage(): string {
       eventsBody: document.getElementById("events-body"),
       actionMsg: document.getElementById("action-msg"),
       btnPoll: document.getElementById("btn-poll"),
+      btnChargeState: document.getElementById("btn-charge-state"),
+      btnHideChargeState: document.getElementById("btn-hide-charge-state"),
+      chargeStateCard: document.getElementById("charge-state-card"),
+      chargeStateMeta: document.getElementById("charge-state-meta"),
+      chargeStateContent: document.getElementById("charge-state-content"),
       btnConnect: document.getElementById("btn-connect"),
       btnRegister: document.getElementById("btn-register"),
       btnRefresh: document.getElementById("btn-refresh"),
@@ -335,6 +356,138 @@ export function renderDashboardPage(): string {
       } finally {
         els.btnPoll.disabled = false;
       }
+    });
+
+    function formatAttributeValue(value) {
+      if (value === null) return "null";
+      if (value === undefined) return "—";
+      if (typeof value === "object") {
+        try {
+          return JSON.stringify(value);
+        } catch {
+          return String(value);
+        }
+      }
+      return String(value);
+    }
+
+    function renderChargeStateInspection(res) {
+      els.chargeStateCard.classList.remove("hidden");
+      els.chargeStateMeta.textContent = "Retrieved at " + formatDate(res.checkedAt);
+      els.chargeStateContent.textContent = "";
+
+      if (res.status === "not_authenticated") {
+        const msg = document.createElement("div");
+        msg.className = "muted";
+        msg.textContent = "Not connected to Tesla yet. Click Connect Tesla first.";
+        els.chargeStateContent.appendChild(msg);
+        return;
+      }
+
+      if (!res.vehicles || res.vehicles.length === 0) {
+        const msg = document.createElement("div");
+        msg.className = "muted";
+        msg.textContent = "No matching vehicles returned by Tesla.";
+        els.chargeStateContent.appendChild(msg);
+        return;
+      }
+
+      for (const v of res.vehicles) {
+        const section = document.createElement("div");
+        section.className = "charge-state-vehicle";
+
+        const header = document.createElement("div");
+        header.className = "charge-state-header";
+
+        const title = document.createElement("div");
+        title.style.fontWeight = "600";
+        title.textContent = (v.displayName || v.vin) + " (" + v.vin + ")";
+
+        const pill = document.createElement("span");
+        pill.className = "pill" + (v.vehicleState === "online" ? " ok" : " warn");
+        pill.textContent = v.vehicleState || "unknown";
+
+        header.append(title, pill);
+        section.appendChild(header);
+
+        if (v.error) {
+          const errDiv = document.createElement("div");
+          errDiv.className = "status-msg err";
+          errDiv.textContent = "Error retrieving charge_state: " + v.error;
+          section.appendChild(errDiv);
+          els.chargeStateContent.appendChild(section);
+          continue;
+        }
+
+        if (v.skippedReason) {
+          const skipDiv = document.createElement("div");
+          skipDiv.className = "muted";
+          skipDiv.textContent = "Skipped without waking vehicle (" + v.skippedReason + ").";
+          section.appendChild(skipDiv);
+          els.chargeStateContent.appendChild(section);
+          continue;
+        }
+
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        for (const label of ["Attribute", "Value", "Description"]) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+
+        const tbody = document.createElement("tbody");
+        for (const attr of v.attributes || []) {
+          const tr = document.createElement("tr");
+
+          const tdKey = document.createElement("td");
+          const code = document.createElement("code");
+          code.textContent = attr.key;
+          tdKey.appendChild(code);
+
+          const tdVal = document.createElement("td");
+          tdVal.textContent = formatAttributeValue(attr.value);
+
+          const tdDesc = document.createElement("td");
+          tdDesc.className = "muted";
+          tdDesc.textContent = attr.description || "";
+
+          tr.append(tdKey, tdVal, tdDesc);
+          tbody.appendChild(tr);
+        }
+
+        table.append(thead, tbody);
+        wrap.appendChild(table);
+        section.appendChild(wrap);
+        els.chargeStateContent.appendChild(section);
+      }
+    }
+
+    els.btnChargeState.addEventListener("click", async () => {
+      els.btnChargeState.disabled = true;
+      try {
+        const res = await apiFetch("/api/charge-state", { method: "POST" });
+        renderChargeStateInspection(res);
+        const totalAttrs = (res.vehicles || []).reduce((sum, v) => sum + (v.attributes ? v.attributes.length : 0), 0);
+        showMessage(
+          els.actionMsg,
+          "Charge state status: " + res.status + " (" + totalAttrs + " attribute(s) retrieved).",
+          false,
+        );
+      } catch (err) {
+        showMessage(els.actionMsg, err.message, true);
+      } finally {
+        els.btnChargeState.disabled = false;
+      }
+    });
+
+    els.btnHideChargeState.addEventListener("click", () => {
+      els.chargeStateCard.classList.add("hidden");
     });
 
     els.btnConnect.addEventListener("click", async () => {

@@ -185,6 +185,21 @@ export async function listVehicles(
 }
 
 /**
+ * Battery level shown by the Tesla mobile app / in-car display.
+ * Prefers `usable_battery_level` (excludes cold-locked capacity, so it can be
+ * 1% or more lower than `battery_level`) and falls back to `battery_level`.
+ */
+export function getUsableBatteryLevel(chargeState: TeslaChargeState): number | null {
+  if (typeof chargeState.usable_battery_level === "number" && Number.isFinite(chargeState.usable_battery_level)) {
+    return chargeState.usable_battery_level;
+  }
+  if (typeof chargeState.battery_level === "number" && Number.isFinite(chargeState.battery_level)) {
+    return chargeState.battery_level;
+  }
+  return null;
+}
+
+/**
  * Fetches only the `charge_state` slice for an already-online vehicle.
  * Uses VIN per Fleet API guidance. Never wakes the vehicle.
  */
@@ -224,7 +239,7 @@ export async function fetchVehicleChargeState(
     response?: { charge_state?: TeslaChargeState };
   };
   const chargeState = payload.response?.charge_state;
-  if (!chargeState || typeof chargeState.battery_level !== "number") {
+  if (!chargeState || getUsableBatteryLevel(chargeState) === null) {
     return null;
   }
   return chargeState;
