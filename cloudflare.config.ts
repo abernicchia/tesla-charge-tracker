@@ -6,6 +6,11 @@ export const worker = defineWorker({
   compatibilityFlags: ["nodejs_compat"],
   entrypoint: "./src/index.ts",
 
+  // Reachable only via the custom domain (protected by Cloudflare Access);
+  // the workers.dev hostname and version preview URLs stay disabled.
+  workersDev: false,
+  previewUrls: false,
+
   // Free plan allows up to 3 cron triggers per Worker.
   // Polling every 30 minutes stays well under Tesla's $10/month free credit
   // (only queries vehicle_data when the vehicle is already online).

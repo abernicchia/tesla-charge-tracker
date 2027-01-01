@@ -113,6 +113,32 @@ npm run deploy
 
 > **Note:** Tesla refresh tokens expire after **3 months** (or when your Tesla password changes). If logs show `401 login_required`, open the dashboard and click **Connect Tesla** again.
 
+### 7. Lock down with Cloudflare Access (recommended)
+
+`cloudflare.config.ts` disables `workers.dev` and version preview URLs (`workersDev: false`, `previewUrls: false`) so all HTTP traffic goes through your custom domain. To put the app behind **Cloudflare Access** while keeping Tesla's public key reachable:
+
+1. **Create an Allow policy** in **Zero Trust → Access controls → Policies → Add a policy**:
+   - **Action:** `Allow`
+   - **Session duration:** `24h` (or your preference)
+   - **Rule:** **Include** → **Emails** → your email address
+2. **Create a Self-hosted application** in **Zero Trust → Access controls → Applications → Create new application → Self-hosted and private**:
+   - Select **Add public hostname**, choose your custom domain, and leave the **path empty** so every route is protected (Access is deny-by-default).
+   - Attach the **Allow** policy from step 1 and select your login method (e.g. One-time PIN or Google).
+   - *(Dashboard workaround)* If clicking **Create** fails with `use_clientless_isolation_app_launcher_url can only be enabled for apps with private destinations`, remove any empty private hostname/IP row on the form or create the app with `cf zero-trust access applications create` setting `"use_clientless_isolation_app_launcher_url": false`.
+3. **Keep Tesla's public key public** using a public path override (no separate Bypass app needed):
+   - Edit the application → **Destinations → Public path overrides → Manage public paths**.
+   - Add the exact pattern `/.well-known/appspecific/com.tesla.3p.public-key.pem`, select **Apply**, and **Save** the application.
+4. **Verify** from an unauthenticated shell:
+   ```bash
+   # Should return 200 with the PEM public key
+   curl -i https://tesla-tracker.yourdomain.com/.well-known/appspecific/com.tesla.3p.public-key.pem
+
+   # Should redirect (302) to Cloudflare Access login
+   curl -i https://tesla-tracker.yourdomain.com/health
+   ```
+
+> **Note:** `GET /auth/callback` is a browser redirect from Tesla back to your already-authenticated Access session, so it does not need to be public. Cron polling (`scheduled`) runs internally on Cloudflare and is unaffected by Access.
+
 ---
 
 ## API Endpoints
