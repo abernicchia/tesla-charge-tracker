@@ -9,6 +9,7 @@ import {
 } from "./config.ts";
 import { generateRandomState, timingSafeEqualStrings } from "./crypto.ts";
 import { renderCallbackPage, renderDashboardPage } from "./dashboard.ts";
+import { FAVICON_SVG, getAppleTouchIconPng } from "./icon.ts";
 import {
   consumeOAuthState,
   createOAuthState,
@@ -88,6 +89,29 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   // 3. Minimal dashboard shell (contains zero vehicle data; loads data after unlock)
   if (method === "GET" && pathname === "/") {
     return htmlResponse(renderDashboardPage());
+  }
+
+  // 3b. App icons for browser tabs and iOS Add to Home Screen
+  if (method === "GET" && pathname === "/apple-touch-icon.png") {
+    return new Response(getAppleTouchIconPng(), {
+      status: 200,
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  if (method === "GET" && pathname === "/favicon.svg") {
+    return new Response(FAVICON_SVG, {
+      status: 200,
+      headers: {
+        "Content-Type": "image/svg+xml; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
   }
 
   // 4. OAuth 2.0 callback (validated via single-use CSRF state in D1)
